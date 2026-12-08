@@ -1,0 +1,220 @@
+name: CD - Deploy to Test Server
+
+on:
+  push:
+    branches: [develop]          # runs when a PR is merged into develop
+  workflow_dispatch:             # manual run, used for the failure test
+    inputs:
+      simulate_failure:
+        description: "Fail on purpose after deployment to test rollback"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One deployment at a time; never cancel one that is half finished
+concurrency:
+  group: deploy-test
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Never deploy from any other branch, even on a manual run
+    if: github.ref == 'refs/heads/develop'
+    # Set the DEPLOY_RUNNER variable to "self-hosted" if the server has a private IP
+    runs-on: ${{ vars.DEPLOY_RUNNER || 'ubuntu-latest' }}
+    environment: test
+    timeout-minutes: 30
+    env:
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+      APP_URL: ${{ vars.APP_URL }}
+      VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+      VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+      VITE_SUPABASE_PROJECT_ID: ${{ vars.VITE_SUPABASE_PROJECT_ID }}
+
+    steps:
+      - name: Check configuration
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DB_URL: ${{ secrets.DB_URL }}
+          RUN_MIGRATIONS: ${{ vars.RUN_MIGRATIONS }}
+        run: |
+          for name in SSH_HOST SSH_USER SSH_PRIVATE_KEY SSH_KNOWN_HOSTS DEPLOY_PATH APP_URL \
+                      VITE_SUPABASE_URL VITE_SUPABASE_PUBLISHABLE_KEY VITE_SUPABASE_PROJECT_ID; do
+            if [ -z "${!name}" ]; then echo "::error::$name is not set"; exit 1; fi
+          done
+          if [ "$SSH_USER" = "root" ]; then echo "::error::root SSH is not allowed"; exit 1; fi
+          if [ "$DEPLOY_PATH" != "/var/www/mis/dist" ]; then
+            echo "::error::DEPLOY_PATH must be /var/www/mis/dist (other folders belong to other applications)"; exit 1
+          fi
+          if [ "$RUN_MIGRATIONS" = "true" ]; then
+            if [ -z "$DB_URL" ]; then echo "::error::DB_URL is not set"; exit 1; fi
+            if ! command -v pg_dump > /dev/null; then echo "::error::pg_dump is not installed on the runner"; exit 1; fi
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run tests
+        run: bun run --if-present test
+
+      - name: Build static site
+        run: npm run build:static
+
+      - name: Check build output
+        run: |
+          test -s dist/index.html
+          echo "$GITHUB_SHA" > dist/version.txt
+
+      - name: Set up SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          dir="$RUNNER_TEMP/ssh"
+          install -d -m 700 "$dir"
+          (umask 077; printf '%s\n' "$SSH_PRIVATE_KEY" > "$dir/key")
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
+          cat > "$dir/config" <<EOF
+          Host testserver
+            HostName $SSH_HOST
+            User $SSH_USER
+            Port ${SSH_PORT:-22}
+            IdentityFile $dir/key
+            IdentitiesOnly yes
+            UserKnownHostsFile $dir/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+            ConnectTimeout 20
+          EOF
+          echo "SSH_CONFIG=$dir/config" >> "$GITHUB_ENV"
+
+      # ---------- Upload (nothing live changes yet) ----------
+      - name: Upload build to staging folder
+        run: |
+          staging="${DEPLOY_PATH%/dist}/dist.staging"
+          ssh -F "$SSH_CONFIG" testserver "mkdir -p '$staging' '$DEPLOY_PATH'"
+          rsync -rltz --delete -e "ssh -F $SSH_CONFIG" dist/ "testserver:$staging/"
+
+      - name: Upload backend to staging folder
+        run: |
+          rsync -rltz --delete --exclude .env --exclude node_modules --exclude logs \
+            -e "ssh -F $SSH_CONFIG" middleware/ testserver:/var/www/mis/middleware.staging/
+
+      # ---------- Backups ----------
+      - name: Back up current version
+        run: |
+          ssh -F "$SSH_CONFIG" testserver "bash -s -- '$DEPLOY_PATH'" <<'EOF'
+          set -euo pipefail
+          live="$1"; backup="${live%/dist}/dist.previous"
+          mkdir -p "$backup"
+          rsync -rlt --delete "$live/" "$backup/"
+          EOF
+
+      - name: Back up backend
+        run: |
+          ssh -F "$SSH_CONFIG" testserver "rsync -a --delete --exclude .env --exclude logs /var/www/mis/middleware/ /var/www/mis/middleware.previous/"
+
+      # ---------- Database (runs only when RUN_MIGRATIONS is true) ----------
+      - name: Back up database
+        if: ${{ vars.RUN_MIGRATIONS == 'true' }}
+        env:
+          DB_URL: ${{ secrets.DB_URL }}
+        run: |
+          set -euo pipefail
+          file="mis-$(date +%Y%m%d-%H%M%S)-${GITHUB_SHA::8}.dump"
+          pg_dump "$DB_URL" -Fc --schema=public |
+            ssh -F "$SSH_CONFIG" testserver "umask 077; mkdir -p ~/db-backups; cat > ~/db-backups/$file"
+          ssh -F "$SSH_CONFIG" testserver "test -s ~/db-backups/$file"
+
+      - name: Run database migrations
+        if: ${{ vars.RUN_MIGRATIONS == 'true' }}
+        env:
+          LOVABLE_DB_MIGRATION_URL: ${{ secrets.DB_URL }}
+        run: bunx drizzle-kit migrate
+
+      # ---------- Deploy ----------
+      - name: Publish new version
+        id: publish
+        run: |
+          ssh -F "$SSH_CONFIG" testserver "bash -s -- '$DEPLOY_PATH'" <<'EOF'
+          set -euo pipefail
+          live="$1"; staging="${live%/dist}/dist.staging"
+          test -s "$staging/index.html"
+          rsync -rlt --omit-dir-times --chmod=D755,F644 --delay-updates --delete-after "$staging/" "$live/"
+          EOF
+
+      - name: Deploy backend
+        id: backend
+        run: |
+          ssh -F "$SSH_CONFIG" testserver "bash -s" <<'EOF'
+          set -euo pipefail
+          cd /var/www/mis/middleware
+          rsync -rlt --exclude .env --exclude node_modules --exclude logs ../middleware.staging/ ./
+          npm ci --omit=dev
+          pm2 restart mis-middleware
+          sleep 10
+          test "$(pm2 pid mis-middleware)" -gt 0
+          curl -sS -o /dev/null --retry 5 --retry-delay 3 --retry-connrefused http://127.0.0.1:3002/
+          EOF
+
+      # ---------- Verify ----------
+      - name: Verify deployment
+        run: |
+          url="${APP_URL%/}"
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors "$url/" > /dev/null
+          deployed=$(curl -fsS --retry 5 --retry-delay 5 "$url/version.txt")
+          if [ "$deployed" != "$GITHUB_SHA" ]; then
+            echo "::error::Version mismatch: server has $deployed, expected $GITHUB_SHA"; exit 1
+          fi
+          echo "Deployed $deployed to $url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Simulate failure (rollback test)
+        if: ${{ inputs.simulate_failure }}
+        run: |
+          echo "::error::Simulated failure to test rollback"
+          exit 1
+
+      # ---------- Rollback ----------
+      - name: Roll back backend on failure
+        if: ${{ (failure() || cancelled()) && steps.backend.outcome != 'skipped' }}
+        run: |
+          ssh -F "$SSH_CONFIG" testserver "bash -s" <<'EOF'
+          set -euo pipefail
+          cd /var/www/mis/middleware
+          rsync -a --delete --exclude .env --exclude logs ../middleware.previous/ ./
+          pm2 restart mis-middleware
+          curl -sS -o /dev/null --retry 5 --retry-delay 3 --retry-connrefused http://127.0.0.1:3002/
+          echo "Previous backend restored"
+          EOF
+
+      - name: Roll back on failure
+        if: ${{ (failure() || cancelled()) && steps.publish.outcome != 'skipped' }}
+        run: |
+          ssh -F "$SSH_CONFIG" testserver "bash -s -- '$DEPLOY_PATH'" <<'EOF'
+          set -euo pipefail
+          live="$1"; backup="${live%/dist}/dist.previous"
+          rsync -rlt --omit-dir-times --delay-updates --delete-after "$backup/" "$live/"
+          echo "Previous version restored"
+          EOF
+
+      - name: Remove SSH key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh"
